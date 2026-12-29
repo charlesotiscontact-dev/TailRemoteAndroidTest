@@ -1,6 +1,16 @@
 package app.tra
 
 import android.app.*
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.text.SpannableString
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.content.*
 import android.net.Uri
 import android.net.nsd.*
@@ -15,6 +25,8 @@ class MainActivity : Activity() {
     private val state by lazy { getSharedPreferences("state", 0) }
     private val found = mutableMapOf<String, String>() // name -> url
     private var web: WebView? = null
+    private val net = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val udp by lazy { DatagramSocket() }
     private var upload: ValueCallback<Array<Uri>>? = null
     private var listener: NsdManager.DiscoveryListener? = null
 
@@ -48,40 +60,60 @@ class MainActivity : Activity() {
     }
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
     private fun showList() {
         web?.destroy(); web = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = 0
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
-        fun button(text: String, click: () -> Unit) = Button(this).also {
-            it.text = text; it.isAllCaps = false; it.setOnClickListener { click() }; box.addView(it)
+        val bg = 0xFF0F1A2E.toInt(); val card = 0xFF1B2A47.toInt(); val amber = 0xFFFFB020.toInt()
+        val ink = 0xFFEAF1FF.toInt(); val muted = 0xFF8FA3C7.toInt()
+        window.statusBarColor = bg; window.navigationBarColor = bg
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(24), dp(20), dp(24)) }
+        fun label(s: CharSequence, size: Float, color: Int) = TextView(this).also {
+            it.text = s; it.textSize = size; it.setTextColor(color)
+            box.addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         }
-        button("📷 Quét mã QR trên PC") {
+        fun tile(s: CharSequence, fill: Int = card, color: Int = ink, click: () -> Unit) = label(s, 17f, color).apply {
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            val shape = GradientDrawable().apply { setColor(fill); cornerRadius = dp(18).toFloat() }
+            background = RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), shape, null)
+            setOnClickListener { click() }
+        }
+        fun two(a: String, b: String) = SpannableString("$a\n$b").apply {
+            setSpan(RelativeSizeSpan(.78f), a.length, length, 0)
+            setSpan(ForegroundColorSpan(muted), a.length, length, 0)
+        }
+        label("TailRemote", 32f, ink).typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
+        label("Chọn máy tính để điều khiển", 15f, muted)
+        tile("Quét mã QR trên PC", amber, bg) {
             GmsBarcodeScanning.getClient(this).startScan()
                 .addOnSuccessListener { it.rawValue?.let { v -> add(v) } }
                 .addOnFailureListener { toast("Không quét được: ${it.message}") }
-        }
-        button("⌨️ Nhập / dán địa chỉ") {
+        }.gravity = Gravity.CENTER
+        tile("Nhập hoặc dán địa chỉ") {
             val name = EditText(this).apply { hint = "Tên PC (tuỳ chọn)" }
-            val url = EditText(this).apply { hint = "máy.tailnet.ts.net hoặc link http://IP:cổng/..." }
+            val url = EditText(this).apply { hint = "máy.tailnet.ts.net hoặc http://IP:cổng/..." }
             val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(name); addView(url) }
             AlertDialog.Builder(this).setTitle("Thêm PC").setView(v)
                 .setPositiveButton("Kết nối") { _, _ -> add(url.text.toString(), name.text.toString().ifBlank { null }) }.show()
-        }
+        }.gravity = Gravity.CENTER
+        label(if (pcs.all.isEmpty()) "Chưa có máy nào. Mở TailRemote trên PC rồi quét mã QR." else "Máy đã lưu (nhấn giữ để xoá)", 14f, muted)
         pcs.all.forEach { (key, value) ->
             val (name, url) = value.toString().split('\n', limit = 2)
-            button("🖥️ $name\n$key") { connect(url) }.setOnLongClickListener {
+            tile(two(name, key)) { connect(url) }.setOnLongClickListener {
                 AlertDialog.Builder(this).setMessage("Xoá $name?")
                     .setPositiveButton("Xoá") { _, _ -> pcs.edit().remove(key).apply(); showList() }.show(); true
             }
         }
+        if (found.isNotEmpty()) label("Tìm thấy trong mạng LAN", 14f, muted)
         found.forEach { (name, url) ->
-            button("📡 $name (cùng mạng LAN)") {
+            tile(two(name, Uri.parse(url).authority ?: url)) {
                 val saved = pcs.getString(Uri.parse(url).authority!!.lowercase(), null)
                 if (saved != null) connect(saved.substringAfter('\n')) else add(url, name)
             }
         }
-        setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(box) })
+        setContentView(ScrollView(this).apply { fitsSystemWindows = true; setBackgroundColor(bg); isFillViewport = true; addView(box) })
     }
 
     private fun connect(url: String) {
@@ -90,7 +122,19 @@ class MainActivity : Activity() {
         val w = WebView(this)
         web?.destroy(); web = w
         w.settings.apply { javaScriptEnabled = true; domStorageEnabled = true; mediaPlaybackRequiresUserGesture = false }
+        w.addJavascriptInterface(object {
+            @JavascriptInterface fun send(state: String) {
+                val host = home ?: return
+                net.execute { runCatching {
+                    val d = state.toByteArray()
+                    udp.send(DatagramPacket(d, d.size, InetAddress.getByName(host), 39777))
+                } }
+            }
+        }, "TailPad")
         w.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(v: WebView, u: String) {
+                v.evaluateJavascript(assets.open("pad.js").bufferedReader().use { it.readText() }, null)
+            }
             override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
                 if (r.url.host == home) return false
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, r.url)) }
